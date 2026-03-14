@@ -2,10 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import { MapComponent } from './components/MapComponent';
 import { Play, Square, Download, Search, Settings, Info, Map as MapIcon, Calendar, Video, Loader2, Archive, Eye, EyeOff } from 'lucide-react';
 import { format, addDays, differenceInDays, parseISO } from 'date-fns';
+import JSZip from 'jszip';
 
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
-import JSZip from 'jszip';
-import { saveAs } from 'file-saver';
 
 // Helper to delay execution
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -40,15 +39,16 @@ export default function App() {
   const [intervalDays, setIntervalDays] = useState(1);
   const [fps, setFps] = useState(10);
   
-  const [resolution, setResolution] = useState<'720p' | '1080p' | '4k' | '8k' | '16k'>('1080p');
-  const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16' | '1:1' | '4:3'>('16:9');
+  const [resolution, setResolution] = useState<'native' | '720p' | '1080p' | '4k' | '8k' | '16k'>('native');
+  const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16' | '1:1' | '4:3' | 'custom'>('16:9');
   const [rotation, setRotation] = useState(0);
   const [cropScale, setCropScale] = useState(100);
-  const [exportFormat, setExportFormat] = useState<'mp4' | 'zip'>('mp4');
+  const [customWidth, setCustomWidth] = useState(800);
+  const [customHeight, setCustomHeight] = useState(600);
+  const [exportFormat, setExportFormat] = useState<'mp4' | 'sequence'>('mp4');
   const [showBorders, setShowBorders] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [colorEnhancement, setColorEnhancement] = useState(false);
-  const [kenBurnsEffect, setKenBurnsEffect] = useState(false);
   const [showUI, setShowUI] = useState(true);
   const [isUIMinimized, setIsUIMinimized] = useState(false);
   
@@ -70,6 +70,10 @@ export default function App() {
   }, []);
 
   const getCropDimensions = () => {
+    if (aspectRatio === 'custom') {
+      return { width: customWidth * (cropScale / 100), height: customHeight * (cropScale / 100) };
+    }
+    
     let aspectW = 16, aspectH = 9;
     if (aspectRatio === '9:16') { aspectW = 9; aspectH = 16; }
     else if (aspectRatio === '1:1') { aspectW = 1; aspectH = 1; }
@@ -90,6 +94,13 @@ export default function App() {
   };
 
   const crop = getCropDimensions();
+
+  const getNativeOutputSize = () => {
+    const scale = Math.pow(2, 9 - zoom);
+    const width = Math.round(crop.width * scale);
+    const height = Math.round(crop.height * scale);
+    return `${width}x${height}`;
+  };
 
   // Handle Search
   const handleSearch = async (e: React.FormEvent) => {
@@ -162,33 +173,45 @@ export default function App() {
     const canvas = canvasRef.current || document.createElement('canvas');
     
     // Determine base height based on resolution
-    let baseHeight = 1080;
-    switch (resolution) {
-      case '720p': baseHeight = 720; break;
-      case '1080p': baseHeight = 1080; break;
-      case '4k': baseHeight = 2160; break;
-      case '8k': baseHeight = 4320; break;
-      case '16k': baseHeight = 8640; break;
-    }
-    
-    // Calculate width based on aspect ratio
-    switch (aspectRatio) {
-      case '16:9':
-        canvas.width = Math.round((baseHeight * 16) / 9);
+    if (resolution === 'native') {
+      const scale = Math.pow(2, 9 - zoom);
+      canvas.width = Math.round(crop.width * scale);
+      canvas.height = Math.round(crop.height * scale);
+    } else {
+      let baseHeight = 1080;
+      switch (resolution) {
+        case '720p': baseHeight = 720; break;
+        case '1080p': baseHeight = 1080; break;
+        case '4k': baseHeight = 2160; break;
+        case '8k': baseHeight = 4320; break;
+        case '16k': baseHeight = 8640; break;
+      }
+      
+      // Calculate width based on aspect ratio
+      if (aspectRatio === 'custom') {
+        const aspect = crop.width / crop.height;
+        canvas.width = Math.round(baseHeight * aspect);
         canvas.height = baseHeight;
-        break;
-      case '9:16':
-        canvas.width = baseHeight;
-        canvas.height = Math.round((baseHeight * 16) / 9);
-        break;
-      case '1:1':
-        canvas.width = baseHeight;
-        canvas.height = baseHeight;
-        break;
-      case '4:3':
-        canvas.width = Math.round((baseHeight * 4) / 3);
-        canvas.height = baseHeight;
-        break;
+      } else {
+        switch (aspectRatio) {
+          case '16:9':
+            canvas.width = Math.round((baseHeight * 16) / 9);
+            canvas.height = baseHeight;
+            break;
+          case '9:16':
+            canvas.width = baseHeight;
+            canvas.height = Math.round((baseHeight * 16) / 9);
+            break;
+          case '1:1':
+            canvas.width = baseHeight;
+            canvas.height = baseHeight;
+            break;
+          case '4:3':
+            canvas.width = Math.round((baseHeight * 4) / 3);
+            canvas.height = baseHeight;
+            break;
+        }
+      }
     }
     
     // Ensure dimensions are even numbers (required by encoders)
@@ -206,21 +229,22 @@ export default function App() {
 
     let muxer: Muxer<ArrayBufferTarget> | null = null;
     let videoEncoder: VideoEncoder | null = null;
-    let zip: JSZip | null = null;
+    let dirHandle: any = null;
     let hasError = false;
     
     if (exportFormat === 'mp4') {
-      let muxerCodec: 'avc' | 'vp9' = ['8k', '16k'].includes(resolution) ? 'vp9' : 'avc';
+      const pixels = canvas.width * canvas.height;
+      let muxerCodec: 'avc' | 'vp9' = pixels > 4000 * 2000 ? 'vp9' : 'avc';
       
       let encoderCodecStr = 'avc1.4D002A'; // H.264 Main Profile, Level 4.2
-      if (resolution === '4k') encoderCodecStr = 'avc1.640033'; // H.264 High Profile, Level 5.1
-      if (resolution === '8k') encoderCodecStr = 'vp09.00.60.08'; // VP9 Level 6.0
-      if (resolution === '16k') encoderCodecStr = 'vp09.00.62.08'; // VP9 Level 6.2
+      if (pixels > 2560 * 1440) encoderCodecStr = 'avc1.640033'; // H.264 High Profile, Level 5.1
+      if (pixels > 4096 * 2160) encoderCodecStr = 'vp09.00.60.08'; // VP9 Level 6.0
+      if (pixels > 7680 * 4320) encoderCodecStr = 'vp09.00.62.08'; // VP9 Level 6.2
 
       let bitrate = 8_000_000;
-      if (resolution === '4k') bitrate = 30_000_000;
-      if (resolution === '8k') bitrate = 80_000_000;
-      if (resolution === '16k') bitrate = 200_000_000;
+      if (pixels > 2560 * 1440) bitrate = 30_000_000;
+      if (pixels > 4096 * 2160) bitrate = 80_000_000;
+      if (pixels > 7680 * 4320) bitrate = 200_000_000;
 
       const config: VideoEncoderConfig = {
         codec: encoderCodecStr,
@@ -274,13 +298,27 @@ export default function App() {
         videoEncoder.configure(config);
       } catch (e) {
         console.error('WebCodecs not supported or failed to initialize:', e);
-        alert('Video encoding is not supported in this browser or for this resolution. Try exporting as ZIP (Image Sequence).');
+        alert('Video encoding is not supported in this browser or for this resolution. Try exporting as Image Sequence (ZIP/Folder).');
         setIsGenerating(false);
         return;
       }
-    } else {
-      // Initialize ZIP export
-      zip = new JSZip();
+    }
+    let useDirectoryPicker = false;
+    let zip: JSZip | null = null;
+    if (exportFormat === 'sequence') {
+      try {
+        if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
+          dirHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
+          useDirectoryPicker = true;
+        } else {
+          console.warn("Directory picker not supported, falling back to ZIP download.");
+          zip = new JSZip();
+        }
+      } catch (err) {
+        console.error('Directory picker cancelled or failed:', err);
+        setIsGenerating(false);
+        return;
+      }
     }
     
     // The crop guide represents the exact geographic area we want to capture.
@@ -317,7 +355,7 @@ export default function App() {
     const maxTileY = Math.floor((startY + boundH) / tileSize);
     
     // Calculate actual zoom level tile coordinates for crisp labels
-    const actualZoom = Math.floor(zoom);
+    const actualZoom = Math.min(Math.floor(idealZoom), 18);
     const actualN = Math.pow(2, actualZoom);
     const actualX = actualN * ((location.lng + 180) / 360);
     const actualY = actualN * (1 - (Math.log(Math.tan(latRad) + 1/Math.cos(latRad)) / Math.PI)) / 2;
@@ -422,11 +460,6 @@ export default function App() {
         
         ctx.translate(canvas.width / 2, canvas.height / 2);
         ctx.rotate((-rotation * Math.PI) / 180);
-        
-        if (kenBurnsEffect) {
-          const scaleMultiplier = 1 + (0.15 * (i / totalFrames));
-          ctx.scale(scaleMultiplier, scaleMultiplier);
-        }
         ctx.translate(-canvas.width / 2, -canvas.height / 2);
 
         if (colorEnhancement) {
@@ -464,7 +497,7 @@ export default function App() {
         ctx.font = `${18 * scaleFactor}px Inter, sans-serif`;
         ctx.fillText('NASA GIBS MODIS Terra', canvas.width - (250 * scaleFactor), canvas.height - (40 * scaleFactor));
         
-        // Encode the frame or add to ZIP
+        // Encode the frame or add to sequence
         if (exportFormat === 'mp4' && videoEncoder) {
           if (videoEncoder.state === 'configured') {
             const timestamp = (i * 1000000) / fps; // in microseconds
@@ -482,12 +515,20 @@ export default function App() {
             hasError = true;
             break;
           }
-        } else if (exportFormat === 'zip' && zip) {
-          // Convert canvas to blob and add to zip
+        } else if (exportFormat === 'sequence') {
+          // Convert canvas to blob and save to directory
           const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.95));
           if (blob) {
             const frameNumber = String(i).padStart(5, '0');
-            zip.file(`frame_${frameNumber}.jpg`, blob);
+            const fileName = `frame_${frameNumber}.jpg`;
+            if (useDirectoryPicker && dirHandle) {
+              const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+              const writable = await fileHandle.createWritable();
+              await writable.write(blob);
+              await writable.close();
+            } else if (zip) {
+              zip.file(fileName, blob);
+            }
           }
         }
         
@@ -517,9 +558,18 @@ export default function App() {
           a.download = `timelapse-${location.name.replace(/\s+/g, '-')}-${startDate}-to-${endDate}.mp4`;
           a.click();
           URL.revokeObjectURL(url);
-        } else if (exportFormat === 'zip' && zip) {
-          const content = await zip.generateAsync({ type: 'blob' });
-          saveAs(content, `timelapse-frames-${location.name.replace(/\s+/g, '-')}-${startDate}-to-${endDate}.zip`);
+        } else if (exportFormat === 'sequence') {
+          if (useDirectoryPicker) {
+            alert('Image sequence successfully saved to the selected folder!');
+          } else if (zip) {
+            try {
+              const content = await zip.generateAsync({ type: 'blob' });
+              saveAs(content, `timelapse_${location.name.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.zip`);
+            } catch (err) {
+              console.error("Error generating ZIP file:", err);
+              alert("Failed to generate ZIP file.");
+            }
+          }
         }
       } catch (e) {
         console.error('Error finalizing export:', e);
@@ -714,12 +764,18 @@ export default function App() {
                   onChange={(e) => setResolution(e.target.value as any)}
                   className="w-full bg-black/50 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:border-emerald-500/50 focus:outline-none appearance-none"
                 >
+                  <option value="native">Native (No Upscaling)</option>
                   <option value="720p">720p (HD)</option>
                   <option value="1080p">1080p (FHD)</option>
                   <option value="4k">4K (UHD)</option>
                   <option value="8k">8K (UHD-2)</option>
                   <option value="16k">16K (Extreme)</option>
                 </select>
+                {resolution === 'native' && (
+                  <div className="text-[10px] text-emerald-400 mt-1">
+                    Output: ~{getNativeOutputSize()} px
+                  </div>
+                )}
               </div>
               <div className="space-y-1.5">
                 <label className="text-[10px] text-zinc-500 uppercase tracking-wider">Ratio</label>
@@ -732,8 +788,32 @@ export default function App() {
                   <option value="9:16">9:16</option>
                   <option value="1:1">1:1</option>
                   <option value="4:3">4:3</option>
+                  <option value="custom">Custom Box</option>
                 </select>
               </div>
+              
+              {aspectRatio === 'custom' && (
+                <div className="grid grid-cols-2 gap-3 pt-2 col-span-2">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] text-zinc-500 uppercase tracking-wider">Box Width</label>
+                    <input 
+                      type="number" 
+                      value={customWidth}
+                      onChange={(e) => setCustomWidth(parseInt(e.target.value) || 800)}
+                      className="w-full bg-black/50 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:border-emerald-500/50 focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] text-zinc-500 uppercase tracking-wider">Box Height</label>
+                    <input 
+                      type="number" 
+                      value={customHeight}
+                      onChange={(e) => setCustomHeight(parseInt(e.target.value) || 600)}
+                      className="w-full bg-black/50 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:border-emerald-500/50 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5 pt-2">
@@ -744,7 +824,7 @@ export default function App() {
                 className="w-full bg-black/50 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:border-emerald-500/50 focus:outline-none appearance-none"
               >
                 <option value="mp4">MP4 Video (Browser Encoding)</option>
-                <option value="zip">ZIP Archive (Image Sequence)</option>
+                <option value="sequence">Image Sequence (ZIP/Folder)</option>
               </select>
             </div>
 
@@ -787,19 +867,6 @@ export default function App() {
                 </div>
                 <span className="text-xs text-zinc-400 group-hover:text-zinc-300 transition-colors">Color Enhancement</span>
               </label>
-
-              <label className="flex items-center gap-3 cursor-pointer group">
-                <div className="relative flex items-center justify-center">
-                  <input 
-                    type="checkbox" 
-                    checked={kenBurnsEffect}
-                    onChange={(e) => setKenBurnsEffect(e.target.checked)}
-                    className="peer sr-only"
-                  />
-                  <div className="w-8 h-4 bg-white/10 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-emerald-500"></div>
-                </div>
-                <span className="text-xs text-zinc-400 group-hover:text-zinc-300 transition-colors">Smooth Zoom (Ken Burns)</span>
-              </label>
             </div>
           </div>
           
@@ -809,6 +876,12 @@ export default function App() {
               <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
               <span>Using NASA GIBS MODIS Terra imagery. Resolution is ~250m/px. Best for regional changes (floods, snow, large fires).</span>
             </p>
+            {resolution !== 'native' && (
+              <p className="mt-2 text-amber-500/80 flex items-start gap-2">
+                <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span><strong>Note:</strong> If you zoom in too far, the image will be upscaled and blurry to fill the {resolution} resolution. Use "Native" resolution to prevent this.</span>
+              </p>
+            )}
             <p className="mt-2 text-zinc-500">
               <strong>Note:</strong> 4K, 8K, and 16K generation requires significant memory and a compatible hardware encoder.
             </p>
@@ -843,8 +916,8 @@ export default function App() {
               </>
             ) : (
               <>
-                <Archive className="w-4 h-4" />
-                Export ZIP Sequence
+                <Download className="w-4 h-4" />
+                Export to Folder
               </>
             )}
           </button>
