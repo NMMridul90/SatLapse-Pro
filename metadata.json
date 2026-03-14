@@ -1,0 +1,5 @@
+{
+  "name": "SatLapse Pro",
+  "description": "Generate high-resolution satellite timelapse videos of any geographic location using NASA GIBS imagery.",
+  "requestFramePermissions": []
+}
